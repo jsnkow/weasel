@@ -9,7 +9,9 @@
 
 #include <filesystem>
 #include <map>
+#include <mutex>
 #include <regex>
+#include <thread>
 #include <rime_api.h>
 
 #define TRANSPARENT_COLOR 0x00000000
@@ -303,36 +305,82 @@ void RimeWithWeaselHandler::UpdateColorTheme(BOOL darkMode) {
   m_ui->style() = get_session_status(m_active_session).style;
 }
 
-// [jk] short clipboard text (<= 64 chars), re-read only when the clipboard
-// changes; handed to Lua scripts as the session property "jk_clipboard".
-static std::string _JkClipboardText() {
-  static DWORD last_seq = 0;
-  static std::string text;
-  DWORD seq = GetClipboardSequenceNumber();
-  if (seq == last_seq)
-    return text;
-  if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) {
-    last_seq = seq;
-    text.clear();
-    return text;
-  }
-  if (!OpenClipboard(NULL))
-    return text;  // busy: try again on the next key
+// [jk] short clipboard text (<= 64 chars), handed to Lua scripts as the
+// session property "jk_clipboard".
+// v6.4: read on a worker thread on WM_CLIPBOARDUPDATE, never in the key path.
+// Reading it in the key path deadlocked with apps that use delayed rendering
+// (RichTextBox, Word, Excel...): the app's thread waits for our key reply, we
+// wait in GetClipboardData for the app to render -> hang until a timeout.
+// Now the key path only takes the cached copy; if the worker blocks on a
+// render, nobody waits for it.
+static std::mutex g_jk_clip_mutex;
+static std::string g_jk_clip_text;
+
+static void _JkReadClipboard() {
   std::wstring w;
-  HANDLE h = GetClipboardData(CF_UNICODETEXT);
-  if (h) {
-    const wchar_t* p = (const wchar_t*)GlobalLock(h);
-    if (p) {
-      size_t n = wcsnlen(p, 65);
-      if (n <= 64)
-        w.assign(p, n);
-      GlobalUnlock(h);
+  bool ok = false;
+  if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) {
+    ok = true;  // no text: empty
+  } else {
+    for (int i = 0; i < 10 && !ok; ++i) {  // busy: retry for ~0.5 s
+      if (!OpenClipboard(NULL)) {
+        Sleep(50);
+        continue;
+      }
+      HANDLE h = GetClipboardData(CF_UNICODETEXT);
+      if (h) {
+        const wchar_t* p = (const wchar_t*)GlobalLock(h);
+        if (p) {
+          size_t n = wcsnlen(p, 65);
+          if (n <= 64)
+            w.assign(p, n);
+          GlobalUnlock(h);
+        }
+      }
+      CloseClipboard();
+      ok = true;
     }
   }
-  CloseClipboard();
-  last_seq = seq;
-  text = wtou8(w);
-  return text;
+  if (!ok)
+    return;
+  std::string t = wtou8(w);
+  std::lock_guard<std::mutex> lock(g_jk_clip_mutex);
+  g_jk_clip_text = std::move(t);
+}
+
+static LRESULT CALLBACK _JkClipWndProc(HWND hwnd, UINT msg, WPARAM wp,
+                                       LPARAM lp) {
+  if (msg == WM_CLIPBOARDUPDATE) {
+    _JkReadClipboard();
+    return 0;
+  }
+  return DefWindowProc(hwnd, msg, wp, lp);
+}
+
+static void _JkClipboardThread() {
+  WNDCLASSW wc = {};
+  wc.lpfnWndProc = _JkClipWndProc;
+  wc.hInstance = GetModuleHandle(NULL);
+  wc.lpszClassName = L"WeaselJkClipboardListener";
+  RegisterClassW(&wc);
+  HWND hwnd = CreateWindowW(wc.lpszClassName, L"", 0, 0, 0, 0, 0,
+                            HWND_MESSAGE, NULL, wc.hInstance, NULL);
+  if (!hwnd)
+    return;
+  AddClipboardFormatListener(hwnd);
+  _JkReadClipboard();  // what's there already
+  MSG m;
+  while (GetMessage(&m, NULL, 0, 0) > 0) {
+    TranslateMessage(&m);
+    DispatchMessage(&m);
+  }
+}
+
+static std::string _JkClipboardText() {
+  static std::once_flag started;
+  std::call_once(started, [] { std::thread(_JkClipboardThread).detach(); });
+  std::lock_guard<std::mutex> lock(g_jk_clip_mutex);
+  return g_jk_clip_text;
 }
 
 BOOL RimeWithWeaselHandler::ProcessKeyEvent(KeyEvent keyEvent,
